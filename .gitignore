@@ -1,0 +1,5 @@
+*.exe
+*.zip
+excluded-apps.txt
+exceptions.txt
+diagnostics.log
