@@ -2,4 +2,5 @@
 *.zip
 excluded-apps.txt
 exceptions.txt
+settings.txt
 diagnostics.log

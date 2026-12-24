@@ -13,6 +13,7 @@ namespace GreekFix{ static class Tests{
   return screen.TrimEnd();}
  static void T(Detector d,string keys,bool greek,string want){var sw=Stopwatch.StartNew();string got=Phrase(d,keys,greek);
   bool ok=got==want;if(!ok)bad++;Console.WriteLine((ok?"ok   ":"FAIL ")+(greek?"EL ":"EN ")+keys+" => "+got+(ok?"":"   [want "+want+"]")+"  "+sw.ElapsedMilliseconds+"ms");}
+ static void Check(string name,bool ok){if(!ok)bad++;Console.WriteLine((ok?"ok   ":"FAIL ")+name);}
  static void Press(int vk,bool shift){var a=new List<N.INPUT>();Action<int,uint> p=(v,f)=>{var i=new N.INPUT();i.type=1;i.ki.vk=(ushort)v;i.ki.flags=f;a.Add(i);};
   if(shift)p(0x10,0);p(vk,0);p(vk,2);if(shift)p(0x10,2);var th=new Thread(()=>N.SendInput((uint)a.Count,a.ToArray(),40));th.Start();while(th.IsAlive){Application.DoEvents();Thread.Sleep(1);}}
  static void Pump(int ms){var s=Stopwatch.StartNew();while(s.ElapsedMilliseconds<ms){Application.DoEvents();Thread.Sleep(2);}}
@@ -63,6 +64,17 @@ namespace GreekFix{ static class Tests{
   T(d,"h etair;ia maw kai to proi;on",false,"η εταιρία μας και το προιόν");
   T(d,"stelnv to arxeio sto email",false,"στελνω το αρχειο στο email");
   T(d,"exv mia vra kai oloi einai edv",false,"εχω μια ωρα και ολοι ειναι εδω");T(d,"Our test kit has a meta analysis and poly buffer",false,"Our test kit has a meta analysis and poly buffer");T(d,"site more are note same time pane",true,"site more are note same time pane");
+  // αγγλική λέξη μέσα σε ελληνική φράση: οι προηγούμενες λέξεις μένουν ελληνικές
+  T(d,"to email moy",true,"το email μου");T(d,"o server epese",true,"ο server επεσε");T(d,"kane restart",true,"κανε restart");T(d,"o covid",true,"ο covid");T(d,"toy giannh",true,"του γιαννη");
+  // δεύτερη αγγλική λέξη: ήταν όλη η φράση αγγλική
+  T(d,"to send me the file",true,"to send me the file");
+  // εξαιρέσεις: μόνο από τη δεύτερη αναίρεση, χωρίς να μετράνε στίξη και κεφαλαία
+  {var u=new UndoCounter();Check("1η αναίρεση: δεν εξαιρείται",!u.Add("kalhmera"));Check("άλλη λέξη: δεν εξαιρείται",!u.Add("kai"));Check("2η αναίρεση: εξαιρείται",u.Add("Kalhmera"));
+   d.ResetRun();var x=d.Word(K("kalhmera,"),false);Check("η λέξη της αναίρεσης δεν έχει στίξη",x!=null&&x.Word=="kalhmera");
+   d.Ignored.Add("kalhmera");foreach(var v in new[]{"kalhmera","Kalhmera","kalhmera,","KALHMERA."}){d.ResetRun();Check("εξαιρείται: "+v,d.Word(K(v),false)==null);}d.Ignored.Clear();}
+  // συνέχεια άλλου κειμένου
+  Check("κολλητά σε URL",Detector.IsGlued("/kai","kai"));Check("κολλητά σε λέξη",Detector.IsGlued("akai","kai"));Check("μετά από κενό",!Detector.IsGlued(" kai","kai"));Check("μετά από παρένθεση",!Detector.IsGlued("(kai","kai"));
+  Check("αρχή πεδίου",!Detector.IsGlued("kai","kai"));Check("άγνωστο κείμενο",!Detector.IsGlued(null,"kai"));Check("άλλο κείμενο",!Detector.IsGlued("/abc","kai"));
   // κοινές αγγλικές λέξεις/όροι: καμία διόρθωση
   foreach(var w in "the be to of and in that have it for not on with he as you do at this but his by from they we say her she or an will my one all would there their what so up out if about who get which go me when make can like time no just him know take people into year your good some could them see other than then now look only come its over think also back after use two how our work first well way even new want because any these give day most us kit elisa biotech lateral flow assay buffer sample pdf app login wifi laptop online meeting invoice google excel".Split(' ')){
    d.ResetRun();if(d.Word(K(w),false)!=null){bad++;Console.WriteLine("FAIL false positive EN "+w);} }
@@ -95,6 +107,9 @@ namespace GreekFix{ static class Tests{
    E(tb,"hello world ",false,"hello world ");
    E(tb,"eyxaristv <",false,"eyxaristv ");
    E(tb,"to paid;i\n",false,"το παιδί\r\n");
+   eng.FixOnEnter=false;E(tb,"to paid;i\n",false,"to paid;i\r\n");eng.FixOnEnter=true;
+   E(tb,"kalhm <;era ",false,"καλημέρα ");
+   E(tb,"to email moy ",true,"το email μου ");
    E(tb,"kalhm;e<era ",true,"καλημέρα ".Replace("έ","ε"));
    E(pw,"parakalv ",false,"parakalv ");
   }
