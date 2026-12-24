@@ -11,6 +11,8 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Windows.Automation;
+using System.Windows.Automation.Text;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("GreekFix")]
@@ -177,25 +179,60 @@ namespace GreekFix
     }
 
     // ---------- Decision ----------
-    public class Fix { public List<Key> Keys = new List<Key>(); public string Old, New; public bool ToGreek; public string Word; }
+    public class Fix
+    {
+        public List<Key> Keys = new List<Key>(); public string Old, New; public bool ToGreek;
+        public string Word;  // η λέξη χωρίς στίξη, για τις εξαιρέσεις. null = δεν μετράει ως αναίρεση λέξης
+        public bool Mixed;   // το Old έχει και τις δύο γλώσσες, άρα δεν ξαναγράφεται με τα ίδια πλήκτρα
+    }
+
+    // Μετράει τις αναιρέσεις κάθε λέξης, χωρίς να ξεχωρίζει κεφαλαία
+    public class UndoCounter
+    {
+        readonly Dictionary<string, int> n = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        // true από τη δεύτερη αναίρεση: η λέξη δεν πρέπει να διορθωθεί ξανά
+        public bool Add(string word) { int c; n.TryGetValue(word, out c); n[word] = ++c; return c >= 2; }
+    }
 
     public class Detector
     {
         class Token { public string Cur, Oth; public List<Key> Keys; }
+        // Φράση που άρχισε με αμφίσημες ελληνικές λέξεις και συνέχισε με αγγλική ("το email").
+        // Old = όπως φαίνεται στην οθόνη, New = όπως θα ήταν αν όλη η φράση είναι αγγλική
+        class Phrase
+        {
+            public string Old = "", New = ""; public List<Key> Keys = new List<Key>(); public int Words;
+            public void Add(string old, string neu, IEnumerable<Key> keys)
+            {
+                Old += old + " "; New += neu + " "; Words++;
+                Keys.AddRange(keys); Keys.Add(new Key { Vk = 0x20, Other = ' ' });
+            }
+        }
         readonly Speller el, en;
         // Πολύ συχνές ελληνικές λέξεις που ο αγγλικός ορθογράφος δέχεται, ενώ δεν είναι κανονικά αγγλικά
         static readonly HashSet<string> NotEnglish = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
             "kai", "apo", "kala", "kati", "panta", "gramma", "ths", "thn", "sthn", "moy" };
-        public readonly HashSet<string> Ignored = new HashSet<string>();
+        public readonly HashSet<string> Ignored = new HashSet<string>(StringComparer.OrdinalIgnoreCase); // χωρίς στίξη
         readonly List<Token> run = new List<Token>(); // αμφίσημες λέξεις στην αρχή της φράσης
         bool runOk = true;
+        Phrase mixed;
 
         public Detector(Speller el, Speller en) { this.el = el; this.en = en; }
 
         // Φορτώνει τα λεξικά από πριν, ώστε να μην αργήσει η πρώτη λέξη
         public void Warm() { el.Score("καλημερα"); en.Score("helllo"); }
-        public void ResetRun() { run.Clear(); runOk = true; }
-        public void BreakRun() { run.Clear(); runOk = false; }
+        public void ResetRun() { run.Clear(); runOk = true; mixed = null; }
+        public void BreakRun() { run.Clear(); runOk = false; mixed = null; }
+        // Τέλος πρότασης = νέα αρχή, αλλιώς η φράση δεν αλλάζει πια αναδρομικά
+        void EndRun(string cur) { if (".!?;".IndexOf(cur[cur.Length - 1]) >= 0) ResetRun(); else BreakRun(); }
+
+        // before = το κείμενο ως τον κέρσορα, από έναν χαρακτήρα πριν από τη λέξη.
+        // true μόνο αν η λέξη είναι σίγουρα συνέχεια άλλου κειμένου ("https://site.gr/kai")
+        public static bool IsGlued(string before, string word)
+        {
+            if (before == null || before.Length != word.Length + 1 || !before.EndsWith(word, StringComparison.Ordinal)) return false;
+            return char.IsLetterOrDigit(before[0]) || "/\\@#._-:=&?%+~".IndexOf(before[0]) >= 0;
+        }
 
         static string Core(string s, bool greek)
         {
@@ -213,17 +250,25 @@ namespace GreekFix
         public Fix Word(IList<Key> keys, bool greek)
         {
             if (keys.Count == 0) { return null; }
+            var was = greek ? null : mixed; mixed = null;
             string cur = Keys2.Text(keys, greek), oth = Keys2.Text(keys, !greek);
             // Εκκρεμής τόνος στο τέλος: δεν ξέρουμε τι θα εμφανιστεί στην οθόνη
             if (greek && Keys2.EndsDead(keys)) { BreakRun(); return null; }
             string cc = Core(cur, greek), oc = Core(oth, !greek);
-            if (cc.Length == 0 || oc.Length == 0 || Ignored.Contains(cur)) { BreakRun(); return null; }
+            if (cc.Length == 0 || oc.Length == 0 || Ignored.Contains(cc)) { BreakRun(); return null; }
 
             int so = Wordy(oc) && (greek || (oth[0] != ';' && oth[0] != ':')) ? (greek ? en : el).Score(oc) : 0;
             if (so == 0)
             {
-                if (".!?;".IndexOf(cur[cur.Length - 1]) >= 0) ResetRun(); else BreakRun(); // νέα πρόταση
-                return null;
+                // Δεύτερη καθαρά αγγλική λέξη: τελικά όλη η φράση ήταν αγγλική, άρα αλλάζει και η αρχή της
+                Fix whole = null;
+                if (was != null && Wordy(cc) && en.Score(cc) >= 2)
+                {
+                    whole = new Fix { Mixed = true, Old = was.Old + cur, New = was.New + cur, Keys = was.Keys };
+                    whole.Keys.AddRange(keys);
+                }
+                EndRun(cur);
+                return whole;
             }
             int sc = Wordy(cc) ? (greek ? el : en).Score(cc) : 0;
             if (!greek && NotEnglish.Contains(cc)) sc = 0;
@@ -234,18 +279,30 @@ namespace GreekFix
             bool weak = letters <= 2 || (letters <= 4 && oc == oc.ToUpperInvariant());
             if (curOk || weak)
             {
+                if (was != null && was.Words < 8) { was.Add(cur, cur, keys); mixed = was; }
                 if (!runOk) { if (".!?".IndexOf(cur[cur.Length - 1]) >= 0) ResetRun(); }
                 else { if (run.Count >= 6) BreakRun(); else run.Add(new Token { Cur = cur, Oth = oth, Keys = keys.ToList() }); }
                 return null;
             }
 
-            var f = new Fix { ToGreek = !greek, Word = cur };
             var pre = runOk ? run : new List<Token>();
+            Phrase start = null;
+            if (greek && pre.Count > 0)
+            {
+                // Αγγλική λέξη μέσα σε ελληνική φράση ("το email"): αλλάζει μόνο αυτή, εκτός αν ακολουθήσει κι άλλη
+                start = new Phrase();
+                foreach (var t in pre) start.Add(t.Cur, t.Oth, t.Keys);
+                start.Add(oth, oth, keys);
+                pre = new List<Token>();
+            }
+
+            var f = new Fix { ToGreek = !greek, Word = cc };
             f.Old = string.Concat(pre.Select(t => t.Cur + " ")) + cur;
             f.New = string.Concat(pre.Select(t => t.Oth + " ")) + oth;
             foreach (var t in pre) { f.Keys.AddRange(t.Keys); f.Keys.Add(new Key { Vk = 0x20, Other = ' ' }); }
             f.Keys.AddRange(keys);
             BreakRun();
+            if (".!?".IndexOf(cur[cur.Length - 1]) < 0) mixed = start;
             return f;
         }
     }
@@ -286,12 +343,12 @@ namespace GreekFix
         public void Ignore(string w) { q.Add(delegate { det.Ignored.Add(w); }); }
 
         // Αν αργήσει, καμία διόρθωση: το hook δεν πρέπει να καθυστερεί το πληκτρολόγιο
-        public Fix Word(List<Key> keys, bool greek)
+        public Fix Word(List<Key> keys, bool greek, int ms)
         {
             Fix f = null;
             var done = new ManualResetEvent(false);
             q.Add(delegate { try { f = det.Word(keys, greek); } finally { done.Set(); } });
-            return done.WaitOne(120) ? f : null;
+            return done.WaitOne(ms) ? f : null;
         }
     }
 
@@ -333,7 +390,8 @@ namespace GreekFix
         public static int Pace = 5; // ms ανάμεσα στα πλήκτρα της διόρθωσης
 
         // Όσο γράφεται μια διόρθωση, τα πλήκτρα του χρήστη περιμένουν στην ουρά με τη σειρά τους
-        class Job { public IntPtr H, Top; public bool Greek; public int Del, Then; public bool ThenShift; public string Text; public List<Key> Keys; }
+        // Keys = null: γράφεται ως κείμενο και όχι με τα ίδια πλήκτρα
+        class Job { public IntPtr H, Top; public bool Greek; public int Del, Then, Clicks; public bool ThenShift; public string Text; public List<Key> Keys; }
         readonly object gate = new object();
         readonly Queue<Key> pending = new Queue<Key>();
         Job job; bool busy; int heldShift;
@@ -342,11 +400,16 @@ namespace GreekFix
         IntPtr kh, mh;
         readonly List<Key> buf = new List<Key>();
         bool dirty, bufGreek;
+        List<Key> prev; bool prevGreek, prevDirty; // η προηγούμενη λέξη, αν ο χρήστης σβήσει το κενό και τη συνεχίσει
+        FieldCheck check, lastCheck;
+        volatile int clicks;
         IntPtr lastFocus;
         Fix undo; int undoTick; IntPtr undoFocus;
-        readonly Dictionary<string, int> undone = new Dictionary<string, int>();
+        readonly UndoCounter undone = new UndoCounter();
 
-        public bool Enabled = true, AcceptInjected;
+        public bool Enabled = true, AcceptInjected, FixOnEnter = true;
+        // Κείμενο που είχε σβηστεί όταν διακόπηκε μια διόρθωση. Μένει μόνο στη μνήμη, ώστε να μπορεί να αντιγραφεί
+        public volatile string Lost;
         public readonly HashSet<string> Excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public string LastApp = "", Status = "καμία λέξη ακόμη";
         public static string Diag = ""; // μόνο για τα τεστ: γιατί (δεν) έγινε η τελευταία διόρθωση
@@ -359,6 +422,7 @@ namespace GreekFix
             kh = N.SetWindowsHookEx(13, kp, m, 0);
             if (kh == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
             mh = N.SetWindowsHookEx(14, mp, m, 0);
+            lastCheck = new FieldCheck(null); // η πρώτη ερώτηση αργεί, ας γίνει πριν από την πρώτη λέξη
         }
         public void Dispose()
         {
@@ -367,13 +431,13 @@ namespace GreekFix
             kh = mh = IntPtr.Zero;
         }
 
-        public void Clear() { buf.Clear(); dirty = false; undo = null; det.ResetRun(); }
-        void Dirty() { buf.Clear(); dirty = true; undo = null; det.BreakRun(); }
+        public void Clear() { buf.Clear(); dirty = false; undo = null; prev = null; prevDirty = false; det.ResetRun(); }
+        void Dirty() { buf.Clear(); dirty = true; undo = null; prev = null; prevDirty = false; det.BreakRun(); }
 
         IntPtr OnMouse(int code, IntPtr w, IntPtr l)
         {
             int m = w.ToInt32();
-            if (code >= 0 && (m == 0x201 || m == 0x204 || m == 0x207)) Clear();
+            if (code >= 0 && (m == 0x201 || m == 0x204 || m == 0x207)) { clicks++; Clear(); }
             return N.CallNextHookEx(mh, code, w, l);
         }
 
@@ -453,8 +517,9 @@ namespace GreekFix
 
             if (N.Down(0x11) || N.Down(0x12) || N.Down(0x5B) || N.Down(0x5C))
             {
-                // AltGr γράφει χαρακτήρα, οι υπόλοιπες συντομεύσεις όχι
-                if (N.Down(0x11) && N.Down(0x12)) Dirty(); else Clear();
+                // AltGr γράφει χαρακτήρα και το Ctrl+V κείμενο: ό,τι ακολουθεί μπορεί να είναι συνέχειά του.
+                // Οι υπόλοιπες συντομεύσεις δεν γράφουν
+                if (N.Down(0x11) && (N.Down(0x12) || vk == 'V')) Dirty(); else Clear();
                 return false;
             }
 
@@ -468,11 +533,12 @@ namespace GreekFix
             undo = null;
 
             if (vk == 0x20 || vk == 0x0D) return Boundary(vk, h, greek);
+            if (vk == 0x2D && N.Down(0x10)) { Dirty(); return false; } // Shift+Insert = επικόλληση
             if (vk == 0x09 || vk == 0x1B || (vk >= 0x21 && vk <= 0x28) || vk == 0x2D || vk == 0x2E) { Clear(); return false; }
             if (vk >= 0x70 && vk <= 0x87) return false; // F-keys
             if (dirty) return false;
 
-            if (buf.Count == 0) bufGreek = greek;
+            if (buf.Count == 0) { bufGreek = greek; StartCheck(); }
             else if (bufGreek != greek) { Dirty(); return false; } // άλλαξε γλώσσα μέσα στη λέξη
 
             bool shift = N.Down(0x10), caps = (N.GetKeyState(0x14) & 1) != 0;
@@ -495,16 +561,22 @@ namespace GreekFix
             if (u != null && h == undoFocus && Environment.TickCount - undoTick < 5000)
             {
                 // Backspace αμέσως μετά από διόρθωση = αναίρεση
-                Replace(h, !u.ToGreek, u.New.Length + 1, u.Old, u.Keys, 0x20);
-                det.Ignore(u.Word);
-                int n; undone.TryGetValue(u.Word, out n); undone[u.Word] = ++n;
-                if (n >= 2 && Learned != null) Learned(u.Word);
-                // Δεύτερη ευκαιρία: η πρώτη αναίρεση ισχύει μέχρι να κλείσει το πρόγραμμα
+                Replace(h, u.Mixed ? u.ToGreek : !u.ToGreek, u.New.Length + 1, u.Old, u.Mixed ? null : u.Keys, 0x20);
+                // Η πρώτη αναίρεση μπορεί να ήταν τυχαία. Στη δεύτερη η λέξη εξαιρείται μόνιμα
+                if (u.Word != null && undone.Add(u.Word)) { det.Ignore(u.Word); if (Learned != null) Learned(u.Word); }
                 Clear(); det.BreakRun();
                 return true;
             }
             if (dirty) return false;
-            if (buf.Count == 0) { Clear(); return false; } // σβήνει παλιό κείμενο
+            if (buf.Count == 0)
+            {
+                if (prevDirty) { Dirty(); return false; }
+                var p = prev; prev = null;
+                if (p == null) { Clear(); return false; } // σβήνει παλιό κείμενο
+                // Έσβησε το κενό: ό,τι γράψει τώρα είναι συνέχεια της προηγούμενης λέξης
+                buf.AddRange(p); bufGreek = prevGreek; det.BreakRun();
+                return false;
+            }
             // Ένα backspace σβήνει έναν χαρακτήρα οθόνης, που μπορεί να είναι δύο πλήκτρα (τόνος + φωνήεν)
             if (bufGreek && Keys2.EndsDead(buf)) { Dirty(); return false; }
             int len = Keys2.Text(buf, bufGreek).Length;
@@ -513,43 +585,91 @@ namespace GreekFix
             return false;
         }
 
+        // Συνολικός χρόνος (ms) που επιτρέπεται να περιμένει ένα πλήκτρο. Τα Windows αγνοούν ή αφαιρούν hooks που αργούν
+        const int HookBudget = 260;
+
         bool Boundary(int vk, IntPtr h, bool greek)
         {
             CWords++;
-            bool wasDirty = dirty; dirty = false;
-            Fix f = null;
-            if (!wasDirty && buf.Count > 0 && bufGreek == greek) f = det.Word(buf.ToList(), greek);
-            else det.BreakRun();
-            buf.Clear();
-            bool enter = vk == 0x0D;
+            bool wasDirty = dirty, enter = vk == 0x0D;
+            var keys = buf.ToList();
+            buf.Clear(); dirty = false; prev = null; prevDirty = wasDirty && !enter;
+            if (enter && !FixOnEnter) { det.ResetRun(); Status = "δεν διορθώνει στο Enter"; return false; }
 
-            Diag = "app=" + LastApp + " greek=" + greek + " dirty=" + wasDirty + " fix=" + (f != null);
-            Status = f == null ? "δεν χρειάστηκε διόρθωση" : "διορθώθηκε";
-            if (f != null && FocusIsPassword()) { f = null; Status = "πεδίο κωδικού ή άγνωστο πεδίο, δεν διορθώθηκε"; }
+            var sw = Stopwatch.StartNew();
+            Func<int, int> left = max => Math.Max(0, Math.Min(max, HookBudget - (int)sw.ElapsedMilliseconds));
+
+            // Πρώτα το πεδίο και μετά η λέξη: ένας κωδικός δεν πρέπει να φτάσει στον ορθογράφο
+            Fix f = null; bool safe = true;
+            if (wasDirty || keys.Count == 0 || bufGreek != greek) det.BreakRun();
+            else
+            {
+                safe = check != null && check.Safe(left(100));
+                if (safe) f = det.Word(keys, greek, left(120)); else det.BreakRun();
+            }
+
+            Diag = "app=" + LastApp + " greek=" + greek + " dirty=" + wasDirty + " safe=" + safe + " fix=" + (f != null);
+            const string unsafeField = "πεδίο κωδικού ή άγνωστο πεδίο, δεν διορθώθηκε";
+            Status = !safe ? unsafeField : f == null ? "δεν χρειάστηκε διόρθωση" : "διορθώθηκε";
+            if (f != null)
+            {
+                // Το πεδίο μπορεί να άλλαξε όσο γραφόταν η λέξη
+                var now = new FieldCheck(f.Old);
+                if (!now.Safe(left(150))) { f = null; Status = unsafeField; }
+                else if (now.Glued(left(100))) { f = null; Status = "συνέχεια άλλου κειμένου, δεν διορθώθηκε"; }
+                Diag += " uia=" + sw.ElapsedMilliseconds + "ms applied=" + (f != null);
+                if (f == null) det.BreakRun();
+            }
             if (f != null)
             {
                 Replace(h, f.ToGreek, f.Old.Length, f.New, f.Keys, vk);
                 if (!enter) { undo = f; undoTick = Environment.TickCount; undoFocus = h; }
             }
+            else if (safe && !wasDirty && !enter && keys.Count > 0) { prev = keys; prevGreek = bufGreek; }
             if (enter) det.ResetRun();
             return f != null;
         }
 
-        // Σε πεδία κωδικών δεν πειράζουμε τίποτα. Αν δεν προλάβουμε να μάθουμε, δεν διορθώνουμε.
-        static bool FocusIsPassword()
+        // Ένας έλεγχος τη φορά: αν ο προηγούμενος δεν έχει απαντήσει, η λέξη μένει χωρίς διόρθωση
+        void StartCheck() { check = lastCheck == null || lastCheck.Done ? (lastCheck = new FieldCheck(null)) : null; }
+
+        // Ρωτάει τα Windows, σε άλλο νήμα, για το πεδίο που έχει την εστίαση. Ξεκινά με το πρώτο γράμμα της λέξης,
+        // ώστε η απάντηση να είναι συνήθως έτοιμη στο τέλος της. Αν δεν προλάβουμε να μάθουμε, δεν διορθώνουμε.
+        class FieldCheck
         {
-            bool pw = true;
-            var done = new ManualResetEvent(false);
-            ThreadPool.QueueUserWorkItem(delegate
+            readonly ManualResetEvent known = new ManualResetEvent(false), looked = new ManualResetEvent(false);
+            volatile bool password = true, glued;
+
+            // word = τι πρέπει να υπάρχει ακριβώς πριν από τον κέρσορα, ή null αν δεν μας ενδιαφέρει
+            public FieldCheck(string word)
             {
-                try { pw = System.Windows.Automation.AutomationElement.FocusedElement.Current.IsPassword; }
-                catch (Exception ex) { Diag += " uiaError=" + ex.GetType().Name + ":" + ex.Message; }
-                done.Set();
-            });
-            var sw = Stopwatch.StartNew();
-            bool ok = done.WaitOne(150);
-            Diag += " uia=" + (ok ? "ok" : "TIMEOUT") + " " + sw.ElapsedMilliseconds + "ms pw=" + pw;
-            return !ok || pw;
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    AutomationElement e = null;
+                    try { e = AutomationElement.FocusedElement; password = e.Current.IsPassword; }
+                    catch (Exception ex) { Diag += " uiaError=" + ex.GetType().Name + ":" + ex.Message; }
+                    known.Set();
+                    try { glued = word != null && !password && Detector.IsGlued(Before(e, word.Length + 1), word); }
+                    catch { } // δεν δίνουν όλα τα προγράμματα το κείμενό τους
+                    looked.Set();
+                });
+            }
+            public bool Done { get { return looked.WaitOne(0); } }
+            public bool Safe(int ms) { return known.WaitOne(ms) && !password; }
+            public bool Glued(int ms) { return looked.WaitOne(ms) && glued; }
+
+            // Οι τελευταίοι n χαρακτήρες πριν από τον κέρσορα, ή null αν το πρόγραμμα δεν τους δίνει
+            static string Before(AutomationElement e, int n)
+            {
+                object p;
+                if (!e.TryGetCurrentPattern(TextPattern.Pattern, out p)) return null;
+                var sel = ((TextPattern)p).GetSelection();
+                if (sel == null || sel.Length != 1) return null;
+                var r = sel[0].Clone();
+                r.MoveEndpointByRange(TextPatternRangeEndpoint.End, r, TextPatternRangeEndpoint.Start);
+                r.MoveEndpointByUnit(TextPatternRangeEndpoint.Start, TextUnit.Character, -n);
+                return r.GetText(n);
+            }
         }
 
         static void Raw(List<N.INPUT> a, int vk, int scan, uint flags)
@@ -586,7 +706,7 @@ namespace GreekFix
             lock (gate)
             {
                 bool shift = N.Down(0x10);
-                job = new Job { H = h, Top = N.GetForegroundWindow(), Greek = greek, Del = del, Text = text, Keys = keys, Then = thenVk, ThenShift = shift };
+                job = new Job { H = h, Top = N.GetForegroundWindow(), Greek = greek, Del = del, Text = text, Keys = keys, Then = thenVk, ThenShift = shift, Clicks = clicks };
                 if (busy) return; // το νήμα τρέχει ήδη και θα την πάρει
                 busy = true;
                 heldShift = !shift ? 0 : N.Down(0xA1) ? 0xA1 : 0xA0;
@@ -626,22 +746,35 @@ namespace GreekFix
 
         // Αλλάζει γλώσσα, σβήνει και ξαναπατάει τα ίδια πλήκτρα, ένα-ένα.
         // Όλα μαζί δεν γίνεται: το Notepad των Windows 11 χάνει ή επαναλαμβάνει χαρακτήρες.
-        static void Apply(Job j)
+        void Apply(Job j)
         {
             bool switched = Switch(j.H, j.Greek);
             Diag += " switched=" + switched;
+            if (!OnTarget(j)) return;
             // Το '_' ακυρώνει τυχόν επιλεγμένη πρόταση αυτόματης συμπλήρωσης, ώστε τα backspace να μετράνε σωστά
             SendKey(0xBD, true, Tag);
-            for (int i = 0; i <= j.Del; i++) { if (N.GetForegroundWindow() != j.Top) return; SendKey(0x08, false, Tag); }
-            if (switched)
-                foreach (var k in j.Keys) { if (N.GetForegroundWindow() != j.Top) return; SendKey(k.Vk, k.Shift, Tag); }
+            for (int i = 0; i <= j.Del; i++)
+            {
+                if (!OnTarget(j)) { if (i > 1) Lost = j.Text; return; } // το πρώτο backspace σβήνει μόνο το '_'
+                SendKey(0x08, false, Tag);
+            }
+            if (switched && j.Keys != null)
+                foreach (var k in j.Keys) { if (!OnTarget(j)) { Lost = j.Text; return; } SendKey(k.Vk, k.Shift, Tag); }
             else
                 foreach (char c in j.Text)
                 {
-                    if (N.GetForegroundWindow() != j.Top) return;
+                    if (!OnTarget(j)) { Lost = j.Text; return; }
                     var a = new List<N.INPUT>(); Raw(a, 0, c, 4); Raw(a, 0, c, 6); Send(a); Pause();
                 }
-            if (N.GetForegroundWindow() == j.Top) SendKey(j.Then, j.ThenShift, Tag);
+            if (OnTarget(j)) SendKey(j.Then, j.ThenShift, Tag);
+        }
+
+        // Γράφουμε ακόμη στο ίδιο πεδίο; Στους browsers όλα τα πεδία είναι ένα παράθυρο, γι' αυτό μετράνε και τα κλικ
+        bool OnTarget(Job j)
+        {
+            if (N.GetForegroundWindow() != j.Top || clicks != j.Clicks) return false;
+            var g = new N.GUITHREADINFO(); g.cb = Marshal.SizeOf(g);
+            return j.H == j.Top || !N.GetGUIThreadInfo(0, ref g) || g.focus == IntPtr.Zero || g.focus == j.H;
         }
 
         // true μόνο αν το παράθυρο άλλαξε όντως γλώσσα
@@ -676,6 +809,7 @@ namespace GreekFix
         static readonly string Dir = AppDomain.CurrentDomain.BaseDirectory;
         static readonly string AppsFile = Path.Combine(Dir, "excluded-apps.txt");
         static readonly string WordsFile = Path.Combine(Dir, "exceptions.txt");
+        static readonly string SettingsFile = Path.Combine(Dir, "settings.txt");
 
         static IEnumerable<string> Lines(string f)
         {
@@ -750,6 +884,24 @@ namespace GreekFix
                     File.WriteAllLines(AppsFile, eng.Excluded.OrderBy(x => x), Encoding.UTF8);
                 };
 
+                eng.FixOnEnter = !Lines(SettingsFile).Contains("enter=off");
+                var mEnter = new ToolStripMenuItem("Διόρθωση και στο Enter") { Checked = eng.FixOnEnter };
+                mEnter.Click += delegate
+                {
+                    eng.FixOnEnter = !eng.FixOnEnter; mEnter.Checked = eng.FixOnEnter;
+                    try { File.WriteAllLines(SettingsFile, new[] { "enter=" + (eng.FixOnEnter ? "on" : "off") }, Encoding.UTF8); }
+                    catch (Exception ex) { tray.ShowBalloonTip(5000, "Η ρύθμιση δεν αποθηκεύτηκε", ex.Message, ToolTipIcon.Warning); }
+                };
+
+                var mLost = new ToolStripMenuItem("Αντιγραφή κειμένου που δεν πρόλαβε να γραφτεί");
+                mLost.Click += delegate
+                {
+                    string t = eng.Lost;
+                    if (t == null) return;
+                    try { Clipboard.SetText(t); eng.Lost = null; }
+                    catch (Exception ex) { tray.ShowBalloonTip(5000, "Η αντιγραφή απέτυχε", ex.Message, ToolTipIcon.Warning); }
+                };
+
                 var mAuto = new ToolStripMenuItem("Εκκίνηση με τα Windows");
                 string cmd = "\"" + Application.ExecutablePath + "\"";
                 using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RunKey, true))
@@ -769,22 +921,27 @@ namespace GreekFix
                 menu.Opening += delegate
                 {
                     mStat.Text = "Τελευταία λέξη: " + eng.Status + (eng.LastApp == "" ? "" : " (" + eng.LastApp + ")");
+                    mLost.Visible = eng.Lost != null;
                     app = eng.LastApp;
                     mApp.Visible = app != "" && app != "explorer";
                     mApp.Text = "Να μη διορθώνει στο " + app;
                     mApp.Checked = eng.Excluded.Contains(app);
                 };
-                menu.Items.AddRange(new ToolStripItem[] { mStat, new ToolStripSeparator(), mOn, mApp, mAuto, new ToolStripSeparator(),
+                menu.Items.AddRange(new ToolStripItem[] { mStat, mLost, new ToolStripSeparator(), mOn, mEnter, mApp, mAuto, new ToolStripSeparator(),
                     new ToolStripMenuItem("Έξοδος", null, delegate { Application.Exit(); }) });
 
                 tray.ContextMenuStrip = menu; tray.Icon = on; tray.Text = "GreekFix: ενεργό"; tray.Visible = true;
                 tray.ShowBalloonTip(5000, "Το GreekFix τρέχει", "Αν δεν βλέπεις το εικονίδιο Aω, πάτα το βελάκι ^ δίπλα στο ρολόι.", ToolTipIcon.Info);
                 // Καταγραφή διάγνωσης μόνο αν υπάρχει το αρχείο diagnostics.log
-                string log = Path.Combine(Dir, "diagnostics.log"), prev = "";
+                string log = Path.Combine(Dir, "diagnostics.log"), prev = "", told = null;
                 using (var timer = new System.Windows.Forms.Timer { Interval = 1000 })
                 {
                     timer.Tick += delegate
                     {
+                        string lost = eng.Lost;
+                        if (lost != null && !ReferenceEquals(lost, told))
+                            tray.ShowBalloonTip(5000, "Μια διόρθωση διακόπηκε", "Δεξί κλικ στο εικονίδιο για να αντιγράψεις το κείμενο που σβήστηκε.", ToolTipIcon.Warning);
+                        told = lost;
                         string x = eng.Summary();
                         if (x == prev || !File.Exists(log)) return;
                         prev = x;
